@@ -24,6 +24,7 @@ import ROLES from "@/common/constants/role.constant";
 import { isLoginVerified } from "@/common/utils/access-token.util";
 import {
   clearOnboardingClientStorage,
+  clearStoredAdminIdentity,
   getOnboardingEmail,
   getResumeOnboardingStep,
   getUser,
@@ -102,7 +103,12 @@ export default function useOnboarding() {
   );
 
   const loggedInUser = getUser();
-  const isAdminUser = loggedInUser?.role === ROLES.ADMIN;
+  const hasValidSession = isLoginVerified();
+  const isAdminUser = hasValidSession && loggedInUser?.role === ROLES.ADMIN;
+  const [continuedEmail, setContinuedEmail] = useState(null);
+  const storedOnboardingEmail =
+    continuedEmail ||
+    (typeof window === "undefined" ? null : getOnboardingEmail() || null);
   const resolvedEmail = useMemo(
     () =>
       isAdminUser
@@ -110,10 +116,17 @@ export default function useOnboarding() {
         : resolveOnboardingEmail({
             inviteTokenPresent,
             inviteResumeEmail,
-            loggedInUserEmail: loggedInUser?.email || null,
-            storedEmail: getOnboardingEmail() || null,
+            loggedInUserEmail: hasValidSession ? loggedInUser?.email || null : null,
+            storedEmail: storedOnboardingEmail,
           }),
-    [inviteTokenPresent, inviteResumeEmail, isAdminUser, loggedInUser?.email]
+    [
+      inviteTokenPresent,
+      inviteResumeEmail,
+      isAdminUser,
+      hasValidSession,
+      loggedInUser?.email,
+      storedOnboardingEmail,
+    ]
   );
 
   const hasUserNavigatedRef = useRef(false);
@@ -160,11 +173,15 @@ export default function useOnboarding() {
       return;
     }
 
-    const user = getUser();
+    let user = getUser();
     if (!t && user?.role === ROLES.ADMIN) {
-      clearOnboardingClientStorage();
-      router.push("/admin/dashboard");
-      return;
+      if (isLoginVerified()) {
+        clearOnboardingClientStorage();
+        router.push("/admin/dashboard");
+        return;
+      }
+      clearStoredAdminIdentity();
+      user = getUser();
     }
     const resumeStep = getResumeOnboardingStep(user);
     if (user?.role === ROLES.CREATOR) {
@@ -240,7 +257,8 @@ export default function useOnboarding() {
 
   useLayoutEffect(() => {
     if (inviteTokenPresent) return;
-    const role = onboardingStatus?.user?.role || getUser()?.role;
+    const role =
+      onboardingStatus?.user?.role || (isLoginVerified() ? getUser()?.role : null);
     if (role === ROLES.CREATOR) {
       dispatch(setIsCreatorModeMode(true));
     } else if (role === ROLES.BRAND) {
@@ -254,7 +272,10 @@ export default function useOnboarding() {
       setShowUnfinishedOnboardingModal(false);
       if (isLoginVerified()) {
         router.push("/admin/dashboard");
+        return;
       }
+      clearStoredAdminIdentity();
+      dispatch(resetOnboardingSession());
       return;
     }
 
@@ -339,13 +360,12 @@ export default function useOnboarding() {
       Number(onboardingStatus?.onboardingStep) >= ONBOARDING_STEPS.COMPLETED;
     if (!completed || !onboardingStatus?.user?.email) return;
     if (!isLoginVerified()) {
-      clearOnboardingClientStorage();
-      dispatch(resetOnboardingSession());
-      setCurrentStep(ONBOARDING_STEPS.ACCOUNT_TYPE_SELECTION);
+      if (preparingRedirect) return;
+      router.push("/login");
       return;
     }
     router.push("/campaign");
-  }, [dispatch, onboardingStatus, onboardingStatusLoading, router]);
+  }, [onboardingStatus, onboardingStatusLoading, preparingRedirect, router]);
 
   useEffect(() => {
     const inviteEmail = validateTokenState?.data?.email;
@@ -427,12 +447,14 @@ export default function useOnboarding() {
     setCurrentStep(next);
   }, []);
 
+  const statusRole = onboardingStatus?.user?.role;
+  const isCreatorWizard = statusRole
+    ? statusRole === ROLES.CREATOR
+    : Boolean(isCreatorMode) ||
+      (hasValidSession && getUser()?.role === ROLES.CREATOR);
+
   const prevStep = useCallback(() => {
     hasUserNavigatedRef.current = true;
-    const isCreatorWizard =
-      Boolean(isCreatorMode) ||
-      onboardingStatus?.user?.role === ROLES.CREATOR ||
-      getUser()?.role === ROLES.CREATOR;
     setCurrentStep((prev) => {
       if (prev === ONBOARDING_STEPS.IDEAL_CREATOR_SETUP) {
         return ONBOARDING_STEPS.CONNECT_SOCIAL;
@@ -444,7 +466,7 @@ export default function useOnboarding() {
       }
       return Math.max(getMinOnboardingStep(), prev - 1);
     });
-  }, [getMinOnboardingStep, isCreatorMode, onboardingStatus?.user?.role]);
+  }, [getMinOnboardingStep, isCreatorWizard]);
 
   const goToIdealCreatorSetup = useCallback(() => {
     hasUserNavigatedRef.current = true;
@@ -453,10 +475,6 @@ export default function useOnboarding() {
 
   const handleWizardStepSelect = useCallback(
     (index) => {
-      const isCreatorWizard =
-        Boolean(isCreatorMode) ||
-        onboardingStatus?.user?.role === ROLES.CREATOR ||
-        getUser()?.role === ROLES.CREATOR;
       const wizardSteps = getOnboardingWizardSteps(isCreatorWizard);
       const target = wizardSteps[index];
       if (!target) return;
@@ -467,7 +485,7 @@ export default function useOnboarding() {
       hasUserNavigatedRef.current = true;
       setCurrentStep(target.id);
     },
-    [currentStep, getMinOnboardingStep, isCreatorMode, onboardingStatus?.user?.role]
+    [currentStep, getMinOnboardingStep, isCreatorWizard]
   );
 
   const handleCreatorTypeChange = useCallback((type) => {
@@ -507,14 +525,17 @@ export default function useOnboarding() {
 
   const handleEmailRecovered = useCallback(
     (email) => {
+      const normalized = String(email || "").trim();
       setShowEmailRecovery(false);
       if (inviteToken) {
         stripInviteTokenFromUrl();
         setInviteToken(null);
         dispatch(resetValidateInviteToken());
       }
-      persistOnboardingEmail(email);
-      dispatch(getOnboardingStatus(email));
+      if (!normalized) return;
+      setContinuedEmail(normalized);
+      persistOnboardingEmail(normalized);
+      dispatch(getOnboardingStatus(normalized));
     },
     [dispatch, inviteToken]
   );
@@ -709,11 +730,6 @@ export default function useOnboarding() {
         <CreatorApplication onBack={handleApplicationBack} onSuccess={handleApplicationSuccess} />
       );
     }
-
-    const isCreatorWizard =
-      Boolean(isCreatorMode) ||
-      onboardingStatus?.user?.role === ROLES.CREATOR ||
-      getUser()?.role === ROLES.CREATOR;
 
     const wrapWizard = (content) => {
       if (!isOnboardingWizardStep(currentStep)) return content;
